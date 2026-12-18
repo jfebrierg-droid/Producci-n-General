@@ -3,7 +3,8 @@
 Script: procesar_ranking.py
 Descripción: Procesamiento de ranking por IA con sistema multi-cuentas de Gemini (Prioridad principal)
 y respaldo automático de OpenRouter (Modelos de visión gratuitos).
-Incluye descarga robusta desde Google Drive con fallback, diagnóstico HTML/PIL y salida con error en CI.
+Incluye descarga robusta desde Google Drive con fallback, validación por firma de imagen,
+diagnóstico HTML/PIL y salida con error en CI.
 """
 
 import base64
@@ -54,19 +55,33 @@ def format_moneda(valor):
     return f"${valor:,.2f}"
 
 
+def _es_firma_imagen(contenido_bytes):
+    if contenido_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if contenido_bytes.startswith(b"\xff\xd8\xff"):
+        return True
+    if contenido_bytes.startswith((b"RIFF", b"GIF87a", b"GIF89a")):
+        return True
+    return False
+
+
 def _es_html_o_confirmacion(contenido_bytes, content_type):
+    if _es_firma_imagen(contenido_bytes):
+        return False
     ct = (content_type or "").lower()
     cabecera = contenido_bytes[:512].decode("utf-8", errors="ignore").lower()
     if "text/html" in ct:
         return True
-    if any(marcador in cabecera for marcador in ("<!doctype html", "<html", "virus scan warning", "accounts.google.com")):
+    if any(
+        marcador in cabecera
+        for marcador in ("<!doctype html", "<html", "virus scan warning", "accounts.google.com")
+    ):
         return True
     return False
 
 
 def _extraer_url_confirmacion(html_bytes, base_url):
     html = html_bytes.decode("utf-8", errors="ignore")
-    # Buscar enlaces de descarga directa con confirm= o uuid=
     match_href = re.search(r'href="([^"]*(?:export=download|confirm=)[^"]*)"', html)
     if match_href:
         href = match_href.group(1).replace("&amp;", "&")
@@ -77,7 +92,10 @@ def _extraer_url_confirmacion(html_bytes, base_url):
     match_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', html)
     match_id = re.search(r'name="id"\s+value="([^"]+)"', html)
     if match_uuid and match_id:
-        return f"https://drive.usercontent.google.com/download?id={match_id.group(1)}&export=download&confirm=t&uuid={match_uuid.group(1)}"
+        return (
+            f"https://drive.usercontent.google.com/download?id={match_id.group(1)}"
+            f"&export=download&confirm=t&uuid={match_uuid.group(1)}"
+        )
     return None
 
 
