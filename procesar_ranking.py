@@ -66,7 +66,7 @@ def obtener_datos_desde_drive_imagen(file_id):
     if response.status_code != 200:
         raise Exception(f"No se pudo descargar la imagen de Google Drive (Código HTTP: {response.status_code}). Verifica que el archivo sea público.")
 
-    image_path = "temp_ranking_drive.jpg"
+    image_path = "reporte_diario.png"
     with open(image_path, "wb") as f:
         for chunk in response.iter_content(chunk_size=32768):
             if chunk:
