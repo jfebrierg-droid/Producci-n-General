@@ -3,30 +3,32 @@
 Script: procesar_ranking.py
 Descripción: Procesamiento de ranking por IA con sistema multi-cuentas de Gemini (Prioridad principal)
 y respaldo automático de OpenRouter (Modelos de visión gratuitos).
-Incluye validación de descarga desde Google Drive para evitar errores HTML.
+Incluye descarga robusta desde Google Drive con fallback, diagnóstico HTML/PIL y salida con error en CI.
 """
 
 import base64
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.utils import formatdate
+import io
 import json
 import os
 import re
 import smtplib
+import sys
 import time
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.utils import formatdate
-from PIL import Image
-import requests
 from google import genai
 from openai import OpenAI  # OpenRouter utiliza el cliente compatible con OpenAI
+from PIL import Image
+import requests
 
 # --- CONFIGURACIÓN DE MULTI-CUENTAS DE GEMINI (Prioridad Principal) ---
 API_KEYS_GEMINI = [
     os.environ.get("GEMINI_API_KEY_4"),
     os.environ.get("GEMINI_API_KEY_3"),
     os.environ.get("GEMINI_API_KEY_2"),
-    os.environ.get("GEMINI_API_KEY")
+    os.environ.get("GEMINI_API_KEY"),
 ]
 
 # Lista maestra con TODOS los miembros del equipo MEGAPODEROSOS
@@ -42,44 +44,121 @@ LISTA_MAESTRA_AGENTES = [
     "Luisa Gonzalez", "Hugo Cruz", "Jose Terrero", "Mercedes Fernandez", "Esperanza Regalado",
     "John Adams", "Maria Soriano", "Albertina Febles", "Remmy Adames", "Franklin Graterol", "Cirilo Fermin",
     "Paula Herrera", "Rafael Capellan", "Salvador Martinez",
-    "Wilfredo Vicente"
+    "Wilfredo Vicente",
 ]
+
 
 def format_moneda(valor):
     if valor < 0:
         return f"-${abs(valor):,.2f}"
     return f"${valor:,.2f}"
 
+
+def _es_html_o_confirmacion(contenido_bytes, content_type):
+    ct = (content_type or "").lower()
+    cabecera = contenido_bytes[:512].decode("utf-8", errors="ignore").lower()
+    if "text/html" in ct:
+        return True
+    if any(marcador in cabecera for marcador in ("<!doctype html", "<html", "virus scan warning", "accounts.google.com")):
+        return True
+    return False
+
+
+def _extraer_url_confirmacion(html_bytes, base_url):
+    html = html_bytes.decode("utf-8", errors="ignore")
+    # Buscar enlaces de descarga directa con confirm= o uuid=
+    match_href = re.search(r'href="([^"]*(?:export=download|confirm=)[^"]*)"', html)
+    if match_href:
+        href = match_href.group(1).replace("&amp;", "&")
+        if href.startswith("http"):
+            return href
+        if href.startswith("/"):
+            return f"https://drive.google.com{href}"
+    match_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', html)
+    match_id = re.search(r'name="id"\s+value="([^"]+)"', html)
+    if match_uuid and match_id:
+        return f"https://drive.usercontent.google.com/download?id={match_id.group(1)}&export=download&confirm=t&uuid={match_uuid.group(1)}"
+    return None
+
+
+def _validar_y_normalizar_imagen(contenido_bytes, origen):
+    try:
+        with Image.open(io.BytesIO(contenido_bytes)) as img_check:
+            img_check.verify()
+        with Image.open(io.BytesIO(contenido_bytes)) as img:
+            img.load()
+            return img.convert("RGB")
+    except Exception as exc:
+        preview = contenido_bytes[:200].decode("utf-8", errors="replace")
+        print(f"Diagnóstico [{origen}]: no es imagen válida ({exc}). Bytes={len(contenido_bytes)}. Inicio={preview!r}")
+        return None
+
+
 def obtener_datos_desde_drive_imagen(file_id):
-    # Usar export=download con cabeceras de navegador para evitar bloqueos de Drive
-    url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    endpoints = [
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t",
+        f"https://drive.google.com/uc?export=download&id={file_id}&confirm=t",
+        f"https://drive.google.com/uc?export=download&id={file_id}",
+        f"https://drive.google.com/uc?export=view&id={file_id}",
+    ]
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
     }
     print("Descargando imagen desde Google Drive...")
 
-    try:
-        session = requests.Session()
-        response = session.get(url, headers=headers, stream=True, timeout=30, allow_redirects=True)
-    except requests.exceptions.Timeout:
-        raise Exception("La solicitud a Google Drive tardó demasiado tiempo (timeout).")
+    session = requests.Session()
+    img_rgb = None
+    ultimo_error = "No se pudo descargar una imagen válida."
 
-    if response.status_code != 200:
-        raise Exception(f"No se pudo descargar la imagen de Google Drive (Código HTTP: {response.status_code}). Verifica que el archivo sea público.")
+    for url in endpoints:
+        try:
+            response = session.get(url, headers=headers, timeout=35, allow_redirects=True)
+        except requests.exceptions.Timeout:
+            ultimo_error = f"Timeout al consultar {url}"
+            print(f"Aviso: {ultimo_error}")
+            continue
+        except requests.exceptions.RequestException as exc:
+            ultimo_error = f"Error de red en {url}: {exc}"
+            print(f"Aviso: {ultimo_error}")
+            continue
 
-    # Validar que Google Drive no haya devuelto una página HTML (error de permisos o inicio de sesión)
-    content_type = response.headers.get("Content-Type", "").lower()
-    if "text/html" in content_type:
+        content_type = response.headers.get("Content-Type", "")
+        contenido = response.content or b""
+        print(f"Intento Drive -> status={response.status_code}, content-type={content_type}, bytes={len(contenido)}")
+
+        if response.status_code != 200:
+            ultimo_error = f"HTTP {response.status_code} en {url}"
+            continue
+
+        if _es_html_o_confirmacion(contenido, content_type):
+            url_confirm = _extraer_url_confirmacion(contenido, url)
+            if url_confirm:
+                print("Detectada página de confirmación de Drive; reintentando con enlace confirmado...")
+                resp_conf = session.get(url_confirm, headers=headers, timeout=35, allow_redirects=True)
+                img_rgb = _validar_y_normalizar_imagen(resp_conf.content or b"", "confirm")
+                if img_rgb is not None:
+                    break
+            ultimo_error = (
+                "Google Drive devolvió HTML en lugar de la imagen. Verifica que el archivo sea "
+                "JPG/PNG y esté compartido como 'Cualquier persona con el enlace' (Lector)."
+            )
+            continue
+
+        img_rgb = _validar_y_normalizar_imagen(contenido, url)
+        if img_rgb is not None:
+            break
+
+    if img_rgb is None:
         raise Exception(
-            "Google Drive devolvió una página web (HTML) en lugar de la imagen. "
-            "Verifica en Drive que el archivo esté compartido como: 'Cualquier persona con el enlace' -> 'Lector'."
+            f"El archivo descargado no es una imagen válida. Asegúrate de que el archivo en Google Drive "
+            f"sea un JPG/PNG y esté compartido como 'Cualquier persona con el enlace'. Detalle: {ultimo_error}"
         )
 
     image_path = "temp_ranking_drive.jpg"
-    with open(image_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=32768):
-            if chunk:
-                f.write(chunk)
+    img_rgb.save(image_path, format="JPEG", quality=95)
 
     print("Analizando imagen con IA...")
 
@@ -104,19 +183,10 @@ def obtener_datos_desde_drive_imagen(file_id):
     """
 
     texto_respuesta = None
-    try:
-        img = Image.open(image_path)
-    except Exception:
-        if os.path.exists(image_path):
-            os.remove(image_path)
-        raise Exception(
-            "El archivo descargado no es una imagen válida. Asegúrate de que el archivo en Google Drive "
-            "sea un JPG/PNG y esté compartido como 'Cualquier persona con el enlace'."
-        )
 
     # --- 1. PRIORIDAD PRINCIPAL: SISTEMA MULTI-CUENTAS GEMINI (4 -> 3 -> 2 -> 1) ---
     print("Intentando procesar con Gemini (Sistema multi-cuentas Key 4 -> 3 -> 2 -> 1)...")
-    modelos_a_probar = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.6-flash']
+    modelos_a_probar = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-3.6-flash"]
 
     for index, api_key in enumerate(API_KEYS_GEMINI):
         if not api_key:
@@ -136,7 +206,7 @@ def obtener_datos_desde_drive_imagen(file_id):
                     print(f"Intentando con Gemini API Key #{4 - index}, modelo {modelo} (intento {intento + 1})...")
                     response = client.models.generate_content(
                         model=modelo,
-                        contents=[img, prompt]
+                        contents=[img_rgb, prompt],
                     )
                     texto_respuesta = response.text
                     exito_modelo = True
@@ -169,11 +239,11 @@ def obtener_datos_desde_drive_imagen(file_id):
             try:
                 client_or = OpenAI(
                     api_key=openrouter_key,
-                    base_url="https://openrouter.ai/api/v1"
+                    base_url="https://openrouter.ai/api/v1",
                 )
 
                 with open(image_path, "rb") as image_file:
-                    base64_image = base64.b64encode(image_file.read()).decode('utf-8')
+                    base64_image = base64.b64encode(image_file.read()).decode("utf-8")
 
                 response_or = client_or.chat.completions.create(
                     model="meta-llama/llama-3.2-11b-vision-instruct:free",
@@ -191,7 +261,7 @@ def obtener_datos_desde_drive_imagen(file_id):
                             ],
                         }
                     ],
-                    max_tokens=2000
+                    max_tokens=2000,
                 )
                 texto_respuesta = response_or.choices[0].message.content
                 print("¡Éxito procesando la imagen con el respaldo de OpenRouter!")
@@ -209,8 +279,8 @@ def obtener_datos_desde_drive_imagen(file_id):
     match = re.search(r"\[.*\]", texto_respuesta, re.DOTALL)
     if match:
         return json.loads(match.group(0))
-    else:
-        raise Exception(f"No se pudo interpretar la respuesta de la IA como JSON:\n{texto_respuesta}")
+    raise Exception(f"No se pudo interpretar la respuesta de la IA como JSON:\n{texto_respuesta}")
+
 
 def parse_monto(valor_str):
     try:
@@ -220,25 +290,36 @@ def parse_monto(valor_str):
     except ValueError:
         return 0.0
 
+
 def obtener_meta(ramo):
-    if ramo == "local": return 30000.0
-    elif ramo == "inter": return 250.0
-    elif ramo == "vida": return 3000.0
-    elif ramo == "auto": return 100000.0
+    if ramo == "local":
+        return 30000.0
+    if ramo == "inter":
+        return 250.0
+    if ramo == "vida":
+        return 3000.0
+    if ramo == "auto":
+        return 100000.0
     return 0.0
+
 
 def cumple_meta(ramo, valor_num):
     return valor_num >= obtener_meta(ramo)
 
+
 def obtener_color(ramo, valor_num):
-    if valor_num < 0: return "background-color: #ef4444; color: #ffffff;"
+    if valor_num < 0:
+        return "background-color: #ef4444; color: #ffffff;"
     color_verde = "background-color: #dcfce7; color: #15803d;"
     color_naranja = "background-color: #ffedd5; color: #c2410c;"
     color_rojo = "background-color: #ffe4e6; color: #b91c1c;"
     meta = obtener_meta(ramo)
-    if valor_num >= meta: return color_verde
-    elif valor_num >= 1: return color_naranja
-    else: return color_rojo
+    if valor_num >= meta:
+        return color_verde
+    if valor_num >= 1:
+        return color_naranja
+    return color_rojo
+
 
 def procesar_y_enviar():
     sender_email = os.environ.get("EMAIL_USER", "jfebrierg@gmail.com")
@@ -252,7 +333,7 @@ def procesar_y_enviar():
         datos_ranking = obtener_datos_desde_drive_imagen(drive_file_id)
     except Exception as e:
         print(f"Error al procesar la imagen de Google Drive: {e}")
-        return
+        sys.exit(1)
 
     datos_extraidos_dict = {}
     for item in datos_ranking:
@@ -283,10 +364,9 @@ def procesar_y_enviar():
             "val_local": val_local,
             "val_inter": val_inter,
             "val_vida": val_vida,
-            "val_auto": val_auto
+            "val_auto": val_auto,
         })
 
-    # Filtrar solo valores mayores a 0 para el Top 5
     top_local = sorted([x for x in datos_procesados if x["val_local"] > 0], key=lambda x: x["val_local"], reverse=True)[:5]
     top_inter = sorted([x for x in datos_procesados if x["val_inter"] > 0], key=lambda x: x["val_inter"], reverse=True)[:5]
     top_vida = sorted([x for x in datos_procesados if x["val_vida"] > 0], key=lambda x: x["val_vida"], reverse=True)[:5]
@@ -298,7 +378,7 @@ def procesar_y_enviar():
             if i < len(lista_top):
                 item = lista_top[i]
                 val = item[f"val_{ramo}"]
-                nombre = item['intermediario']
+                nombre = item["intermediario"]
 
                 if val <= 0:
                     detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(0.0)})</span>"
@@ -310,14 +390,21 @@ def procesar_y_enviar():
                         detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(val)})</span>"
                     else:
                         falta = meta - val
-                        detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(val)})</span><br><span style='font-size: 15px; color: #c2410c; font-weight: bold; padding-left: 20px;'>— Te faltan {format_moneda(falta)} para ganar!!</span>"
+                        detalle = (
+                            f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>"
+                            f"({format_moneda(val)})</span><br><span style='font-size: 15px; color: #c2410c; "
+                            f"font-weight: bold; padding-left: 20px;'>— Te faltan {format_moneda(falta)} para ganar!!</span>"
+                        )
 
                 html_tops += f"{i+1}. {detalle}<br>"
             else:
                 html_tops += f"{i+1}. <span style='color: #0284c7; font-style: italic; font-weight: bold;'>Tú puedes estar en este Top</span><br>"
         return html_tops
 
-    meses_es = {1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio", 7: "julio", 8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre"}
+    meses_es = {
+        1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio",
+        7: "julio", 8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre",
+    }
     mes_actual = meses_es.get(datetime.now().month, "mes")
 
     datos_procesados.sort(key=lambda x: (x["val_local"], x["val_inter"], x["val_vida"], x["val_auto"]), reverse=True)
@@ -387,7 +474,7 @@ def procesar_y_enviar():
     </div>
     """
 
-    BANNER_URL = "https://raw.githubusercontent.com/jfebrierg-droid/Producci-n-General/refs/heads/main/Banner%20Ranking%20de%20Producci%C3%B3n%20-%201.jpg"
+    banner_url = "https://raw.githubusercontent.com/jfebrierg-droid/Producci-n-General/refs/heads/main/Banner%20Ranking%20de%20Producci%C3%B3n%20-%201.jpg"
 
     html_content = f"""
     <!DOCTYPE html>
@@ -402,7 +489,7 @@ def procesar_y_enviar():
                 <tr>
                     <td align="center" style="padding: 0;">
                         <img
-                            src="{BANNER_URL}"
+                            src="{banner_url}"
                             alt="Ranking de Producción - MEGAPODEROSOS"
                             width="850"
                             style="display:block; width:850px; max-width:100%; height:auto; border:0; outline:none; text-decoration:none;"
@@ -457,6 +544,8 @@ def procesar_y_enviar():
         print("Correo enviado exitosamente.")
     except Exception as e:
         print(f"Error al enviar el correo: {e}")
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     procesar_y_enviar()
