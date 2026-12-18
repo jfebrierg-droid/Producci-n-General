@@ -229,7 +229,7 @@ def procesar_y_enviar():
     recipient_email = os.environ.get("EMAIL_RECIPIENT", "jfebrierg@gmail.com")
     
     # ID actualizado del archivo en Google Drive
-    drive_file_id = "1jv4N7I8qmtSij0065bHfkIWkFHPRTSD8"
+    drive_file_id = "13oqd99UQEAHXzJM7pH4j9u1NAKz_VN4_"
 
     try:
         datos_ranking = obtener_datos_desde_drive_imagen(drive_file_id)
