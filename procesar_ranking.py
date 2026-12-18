@@ -3,7 +3,7 @@
 Script: procesar_ranking.py
 Descripción: Procesamiento de ranking por IA con sistema multi-cuentas de Gemini (Prioridad principal)
 y respaldo automático de OpenRouter (Modelos de visión gratuitos).
-Estructura MIME robusta para compatibilidad total con Outlook.
+Incluye validación de descarga desde Google Drive para evitar errores HTML.
 """
 
 import base64
@@ -13,11 +13,9 @@ import os
 import re
 import smtplib
 import time
-from pathlib import Path
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.image import MIMEImage
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate
 from PIL import Image
 import requests
 from google import genai
@@ -31,7 +29,7 @@ API_KEYS_GEMINI = [
     os.environ.get("GEMINI_API_KEY")
 ]
 
-# Lista maestra con TODOS los miembros del equipo MEGAPODEROSOS (Estefania Villegas actualizada a Rogers)
+# Lista maestra con TODOS los miembros del equipo MEGAPODEROSOS
 LISTA_MAESTRA_AGENTES = [
     "Milvio Espinal", "Delkis Perez", "Sory Morla", "Indhira Mora",
     "Ruddy Arias", "Leomayra Alcantara", "Marcos Adames", "Maria De La Cruz", "Indhira Santos",
@@ -53,27 +51,38 @@ def format_moneda(valor):
     return f"${valor:,.2f}"
 
 def obtener_datos_desde_drive_imagen(file_id):
-    # URL de visualización directa con el ID actualizado del reporte diario
-    url = f"https://drive.google.com/uc?export=view&id={file_id}"
+    # Usar export=download con cabeceras de navegador para evitar bloqueos de Drive
+    url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
     print("Descargando imagen desde Google Drive...")
 
     try:
         session = requests.Session()
-        response = session.get(url, stream=True, timeout=30)
+        response = session.get(url, headers=headers, stream=True, timeout=30, allow_redirects=True)
     except requests.exceptions.Timeout:
         raise Exception("La solicitud a Google Drive tardó demasiado tiempo (timeout).")
 
     if response.status_code != 200:
         raise Exception(f"No se pudo descargar la imagen de Google Drive (Código HTTP: {response.status_code}). Verifica que el archivo sea público.")
 
-    image_path = "reporte_diario.png"
+    # Validar que Google Drive no haya devuelto una página HTML (error de permisos o inicio de sesión)
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "text/html" in content_type:
+        raise Exception(
+            "Google Drive devolvió una página web (HTML) en lugar de la imagen. "
+            "Verifica en Drive que el archivo esté compartido como: 'Cualquier persona con el enlace' -> 'Lector'."
+        )
+
+    image_path = "temp_ranking_drive.jpg"
     with open(image_path, "wb") as f:
         for chunk in response.iter_content(chunk_size=32768):
             if chunk:
                 f.write(chunk)
 
     print("Analizando imagen con IA...")
-    
+
     prompt = """
     Analiza esta imagen que contiene un reporte o tabla de producción de seguros del equipo MEGAPODEROSOS.
     Extrae la información de TODOS los intermediarios que aparecen y sus montos en los siguientes ramos:
@@ -95,7 +104,15 @@ def obtener_datos_desde_drive_imagen(file_id):
     """
 
     texto_respuesta = None
-    img = Image.open(image_path)
+    try:
+        img = Image.open(image_path)
+    except Exception:
+        if os.path.exists(image_path):
+            os.remove(image_path)
+        raise Exception(
+            "El archivo descargado no es una imagen válida. Asegúrate de que el archivo en Google Drive "
+            "sea un JPG/PNG y esté compartido como 'Cualquier persona con el enlace'."
+        )
 
     # --- 1. PRIORIDAD PRINCIPAL: SISTEMA MULTI-CUENTAS GEMINI (4 -> 3 -> 2 -> 1) ---
     print("Intentando procesar con Gemini (Sistema multi-cuentas Key 4 -> 3 -> 2 -> 1)...")
@@ -105,13 +122,13 @@ def obtener_datos_desde_drive_imagen(file_id):
         if not api_key:
             print(f"Aviso: La API Key #{4 - index} de Gemini no está configurada o está vacía.")
             continue
-        
+
         try:
             client = genai.Client(api_key=api_key)
         except Exception as e_init:
             print(f"Aviso al inicializar cliente Gemini Key #{4 - index}: {e_init}")
             continue
-        
+
         for modelo in modelos_a_probar:
             exito_modelo = False
             for intento in range(3):
@@ -147,19 +164,19 @@ def obtener_datos_desde_drive_imagen(file_id):
     if not texto_respuesta:
         print("Gemini agotó sus intentos. Activando respaldo con OpenRouter...")
         openrouter_key = os.environ.get("OPENROUTER_API_KEY")
-        
+
         if openrouter_key:
             try:
                 client_or = OpenAI(
                     api_key=openrouter_key,
                     base_url="https://openrouter.ai/api/v1"
                 )
-                
+
                 with open(image_path, "rb") as image_file:
                     base64_image = base64.b64encode(image_file.read()).decode('utf-8')
-                
+
                 response_or = client_or.chat.completions.create(
-                    model="meta-llama/llama-3.2-11b-vision-instruct:free",  # Modelo visual gratuito en OpenRouter
+                    model="meta-llama/llama-3.2-11b-vision-instruct:free",
                     messages=[
                         {
                             "role": "user",
@@ -227,7 +244,7 @@ def procesar_y_enviar():
     sender_email = os.environ.get("EMAIL_USER", "jfebrierg@gmail.com")
     password = os.environ.get("EMAIL_PASSWORD", "AQUI_TU_CONTRASEÑA_DE_APLICACION")
     recipient_email = os.environ.get("EMAIL_RECIPIENT", "jfebrierg@gmail.com")
-    
+
     # ID actualizado del archivo en Google Drive
     drive_file_id = "13oqd99UQEAHXzJM7pH4j9u1NAKz_VN4_"
 
@@ -282,7 +299,7 @@ def procesar_y_enviar():
                 item = lista_top[i]
                 val = item[f"val_{ramo}"]
                 nombre = item['intermediario']
-                
+
                 if val <= 0:
                     detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(0.0)})</span>"
                 elif cumple_meta(ramo, val):
@@ -294,7 +311,7 @@ def procesar_y_enviar():
                     else:
                         falta = meta - val
                         detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(val)})</span><br><span style='font-size: 15px; color: #c2410c; font-weight: bold; padding-left: 20px;'>— Te faltan {format_moneda(falta)} para ganar!!</span>"
-                
+
                 html_tops += f"{i+1}. {detalle}<br>"
             else:
                 html_tops += f"{i+1}. <span style='color: #0284c7; font-style: italic; font-weight: bold;'>Tú puedes estar en este Top</span><br>"
@@ -332,7 +349,7 @@ def procesar_y_enviar():
     <div style="font-family: Arial, sans-serif; color: #1e293b; text-align: left;">
         <div style="font-size: 28px; font-weight: bold; color: #0284c7; margin-bottom: 14px; letter-spacing: 0.5px; text-align: left;">🔥 EQUIPO MEGAPODEROSOS 💪</div>
         <div style="font-size: 22px; font-weight: bold; color: #334155; margin-bottom: 20px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; text-align: left;">📊 Numeritos del mes de {mes_actual.capitalize()}</div>
-        
+
         <table style="width: 100%; border-collapse: collapse; font-size: 19px; line-height: 1.6; text-align: left;">
             <tr>
                 <td style="width: 50%; vertical-align: top; padding-right: 16px; padding-bottom: 25px; text-align: left;">
@@ -363,7 +380,7 @@ def procesar_y_enviar():
                 </td>
             </tr>
         </table>
-        
+
         <div style="margin-top: 20px; font-size: 19px; color: #475569; border-top: 1px solid #e2e8f0; padding-top: 16px; text-align: left; font-weight: bold;">
             A continuación, el detalle completo de la producción:
         </div>
