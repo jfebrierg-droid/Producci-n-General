@@ -8,27 +8,29 @@ Estructura MIME robusta para compatibilidad total con Outlook.
 
 import base64
 from datetime import datetime
-import json
-import os
-import re
-import smtplib
-import time
-from pathlib import Path
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.image import MIMEImage
 from email.utils import formatdate, make_msgid
-from PIL import Image
-import requests
+import io
+import json
+import os
+from pathlib import Path
+import re
+import smtplib
+import sys
+import time
 from google import genai
 from openai import OpenAI  # OpenRouter utiliza el cliente compatible con OpenAI
+from PIL import Image
+import requests
 
 # --- CONFIGURACIÓN DE MULTI-CUENTAS DE GEMINI (Prioridad Principal) ---
 API_KEYS_GEMINI = [
     os.environ.get("GEMINI_API_KEY_4"),
     os.environ.get("GEMINI_API_KEY_3"),
     os.environ.get("GEMINI_API_KEY_2"),
-    os.environ.get("GEMINI_API_KEY")
+    os.environ.get("GEMINI_API_KEY"),
 ]
 
 # Lista maestra con TODOS los miembros del equipo MEGAPODEROSOS (Estefania Villegas actualizada a Rogers)
@@ -44,36 +46,117 @@ LISTA_MAESTRA_AGENTES = [
     "Luisa Gonzalez", "Hugo Cruz", "Jose Terrero", "Mercedes Fernandez", "Esperanza Regalado",
     "John Adams", "Maria Soriano", "Albertina Febles", "Remmy Adames", "Franklin Graterol", "Cirilo Fermin",
     "Paula Herrera", "Rafael Capellan", "Salvador Martinez",
-    "Wilfredo Vicente"
+    "Wilfredo Vicente",
 ]
+
 
 def format_moneda(valor):
     if valor < 0:
         return f"-${abs(valor):,.2f}"
     return f"${valor:,.2f}"
 
+
+def _es_firma_imagen(contenido_bytes):
+    return contenido_bytes.startswith((
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"RIFF",
+        b"GIF87a",
+        b"GIF89a",
+    ))
+
+
+def _extraer_url_confirmacion(html_bytes):
+    html = html_bytes.decode("utf-8", errors="ignore")
+    match_href = re.search(r'href="([^"]*(?:export=download|confirm=)[^"]*)"', html)
+    if match_href:
+        href = match_href.group(1).replace("&amp;", "&")
+        if href.startswith("http"):
+            return href
+        if href.startswith("/"):
+            return f"https://drive.google.com{href}"
+    match_uuid = re.search(r'name="uuid"\s+value="([^"]+)"', html)
+    match_id = re.search(r'name="id"\s+value="([^"]+)"', html)
+    if match_uuid and match_id:
+        return (
+            f"https://drive.usercontent.google.com/download?id={match_id.group(1)}"
+            f"&export=download&confirm=t&uuid={match_uuid.group(1)}"
+        )
+    return None
+
+
+def _validar_imagen_pil(contenido_bytes, origen):
+    if not contenido_bytes or not _es_firma_imagen(contenido_bytes):
+        preview = contenido_bytes[:200].decode("utf-8", errors="replace")
+        print(f"Diagnóstico [{origen}]: bytes={len(contenido_bytes)}, inicio={preview!r}")
+        return None
+    try:
+        with Image.open(io.BytesIO(contenido_bytes)) as img_check:
+            img_check.verify()
+        with Image.open(io.BytesIO(contenido_bytes)) as img:
+            img.load()
+            return img.convert("RGB")
+    except Exception as exc:
+        print(f"Diagnóstico [{origen}]: PIL rechazó el archivo ({exc})")
+        return None
+
+
 def obtener_datos_desde_drive_imagen(file_id):
-    # URL de visualización directa con el ID actualizado del reporte diario
-    url = f"https://drive.google.com/uc?export=view&id={file_id}"
+    endpoints = [
+        f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t",
+        f"https://drive.google.com/uc?export=download&id={file_id}&confirm=t",
+        f"https://drive.google.com/uc?export=download&id={file_id}",
+        f"https://drive.google.com/uc?export=view&id={file_id}",
+    ]
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
     print("Descargando imagen desde Google Drive...")
 
-    try:
-        session = requests.Session()
-        response = session.get(url, stream=True, timeout=30)
-    except requests.exceptions.Timeout:
-        raise Exception("La solicitud a Google Drive tardó demasiado tiempo (timeout).")
+    session = requests.Session()
+    img = None
 
-    if response.status_code != 200:
-        raise Exception(f"No se pudo descargar la imagen de Google Drive (Código HTTP: {response.status_code}). Verifica que el archivo sea público.")
+    for url in endpoints:
+        try:
+            response = session.get(url, headers=headers, timeout=30, allow_redirects=True)
+        except requests.exceptions.Timeout:
+            print(f"Timeout en {url}")
+            continue
+        except requests.exceptions.RequestException as exc:
+            print(f"Error de red en {url}: {exc}")
+            continue
+
+        content_type = response.headers.get("Content-Type", "")
+        contenido = response.content or b""
+        print(f"Drive -> status={response.status_code}, type={content_type}, bytes={len(contenido)}")
+
+        if response.status_code != 200:
+            continue
+
+        img = _validar_imagen_pil(contenido, url)
+        if img is not None:
+            break
+
+        url_confirm = _extraer_url_confirmacion(contenido)
+        if url_confirm:
+            resp_conf = session.get(url_confirm, headers=headers, timeout=30, allow_redirects=True)
+            img = _validar_imagen_pil(resp_conf.content or b"", "confirm")
+            if img is not None:
+                break
+
+    if img is None:
+        raise Exception(
+            "No se pudo obtener una imagen válida desde Google Drive (posible HTML/confirmación o archivo no público)."
+        )
 
     image_path = "temp_ranking_drive.jpg"
-    with open(image_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=32768):
-            if chunk:
-                f.write(chunk)
+    img.save(image_path, format="JPEG", quality=95)
 
     print("Analizando imagen con IA...")
-    
+
     prompt = """
     Analiza esta imagen que contiene un reporte o tabla de producción de seguros del equipo MEGAPODEROSOS.
     Extrae la información de TODOS los intermediarios que aparecen y sus montos en los siguientes ramos:
@@ -95,23 +178,22 @@ def obtener_datos_desde_drive_imagen(file_id):
     """
 
     texto_respuesta = None
-    img = Image.open(image_path)
 
     # --- 1. PRIORIDAD PRINCIPAL: SISTEMA MULTI-CUENTAS GEMINI (4 -> 3 -> 2 -> 1) ---
     print("Intentando procesar con Gemini (Sistema multi-cuentas Key 4 -> 3 -> 2 -> 1)...")
-    modelos_a_probar = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-3.6-flash']
+    modelos_a_probar = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-3.6-flash"]
 
     for index, api_key in enumerate(API_KEYS_GEMINI):
         if not api_key:
             print(f"Aviso: La API Key #{4 - index} de Gemini no está configurada o está vacía.")
             continue
-        
+
         try:
             client = genai.Client(api_key=api_key)
         except Exception as e_init:
             print(f"Aviso al inicializar cliente Gemini Key #{4 - index}: {e_init}")
             continue
-        
+
         for modelo in modelos_a_probar:
             exito_modelo = False
             for intento in range(3):
@@ -119,7 +201,7 @@ def obtener_datos_desde_drive_imagen(file_id):
                     print(f"Intentando con Gemini API Key #{4 - index}, modelo {modelo} (intento {intento + 1})...")
                     response = client.models.generate_content(
                         model=modelo,
-                        contents=[img, prompt]
+                        contents=[img, prompt],
                     )
                     texto_respuesta = response.text
                     exito_modelo = True
@@ -147,17 +229,17 @@ def obtener_datos_desde_drive_imagen(file_id):
     if not texto_respuesta:
         print("Gemini agotó sus intentos. Activando respaldo con OpenRouter...")
         openrouter_key = os.environ.get("OPENROUTER_API_KEY")
-        
+
         if openrouter_key:
             try:
                 client_or = OpenAI(
                     api_key=openrouter_key,
-                    base_url="https://openrouter.ai/api/v1"
+                    base_url="https://openrouter.ai/api/v1",
                 )
-                
+
                 with open(image_path, "rb") as image_file:
-                    base64_image = base64.b64encode(image_file.read()).decode('utf-8')
-                
+                    base64_image = base64.b64encode(image_file.read()).decode("utf-8")
+
                 response_or = client_or.chat.completions.create(
                     model="meta-llama/llama-3.2-11b-vision-instruct:free",  # Modelo visual gratuito en OpenRouter
                     messages=[
@@ -174,7 +256,7 @@ def obtener_datos_desde_drive_imagen(file_id):
                             ],
                         }
                     ],
-                    max_tokens=2000
+                    max_tokens=2000,
                 )
                 texto_respuesta = response_or.choices[0].message.content
                 print("¡Éxito procesando la imagen con el respaldo de OpenRouter!")
@@ -192,8 +274,8 @@ def obtener_datos_desde_drive_imagen(file_id):
     match = re.search(r"\[.*\]", texto_respuesta, re.DOTALL)
     if match:
         return json.loads(match.group(0))
-    else:
-        raise Exception(f"No se pudo interpretar la respuesta de la IA como JSON:\n{texto_respuesta}")
+    raise Exception(f"No se pudo interpretar la respuesta de la IA como JSON:\n{texto_respuesta}")
+
 
 def parse_monto(valor_str):
     try:
@@ -203,31 +285,43 @@ def parse_monto(valor_str):
     except ValueError:
         return 0.0
 
+
 def obtener_meta(ramo):
-    if ramo == "local": return 30000.0
-    elif ramo == "inter": return 250.0
-    elif ramo == "vida": return 3000.0
-    elif ramo == "auto": return 100000.0
+    if ramo == "local":
+        return 30000.0
+    elif ramo == "inter":
+        return 250.0
+    elif ramo == "vida":
+        return 3000.0
+    elif ramo == "auto":
+        return 100000.0
     return 0.0
+
 
 def cumple_meta(ramo, valor_num):
     return valor_num >= obtener_meta(ramo)
 
+
 def obtener_color(ramo, valor_num):
-    if valor_num < 0: return "background-color: #ef4444; color: #ffffff;"
+    if valor_num < 0:
+        return "background-color: #ef4444; color: #ffffff;"
     color_verde = "background-color: #dcfce7; color: #15803d;"
     color_naranja = "background-color: #ffedd5; color: #c2410c;"
     color_rojo = "background-color: #ffe4e6; color: #b91c1c;"
     meta = obtener_meta(ramo)
-    if valor_num >= meta: return color_verde
-    elif valor_num >= 1: return color_naranja
-    else: return color_rojo
+    if valor_num >= meta:
+        return color_verde
+    elif valor_num >= 1:
+        return color_naranja
+    else:
+        return color_rojo
+
 
 def procesar_y_enviar():
     sender_email = os.environ.get("EMAIL_USER", "jfebrierg@gmail.com")
     password = os.environ.get("EMAIL_PASSWORD", "AQUI_TU_CONTRASEÑA_DE_APLICACION")
     recipient_email = os.environ.get("EMAIL_RECIPIENT", "jfebrierg@gmail.com")
-    
+
     # ID actualizado del archivo en Google Drive
     drive_file_id = "1Y12tQFYyUuUZsni_IaVB3MY-3XTM3Ud2"
 
@@ -235,7 +329,7 @@ def procesar_y_enviar():
         datos_ranking = obtener_datos_desde_drive_imagen(drive_file_id)
     except Exception as e:
         print(f"Error al procesar la imagen de Google Drive: {e}")
-        return
+        sys.exit(1)
 
     datos_extraidos_dict = {}
     for item in datos_ranking:
@@ -266,7 +360,7 @@ def procesar_y_enviar():
             "val_local": val_local,
             "val_inter": val_inter,
             "val_vida": val_vida,
-            "val_auto": val_auto
+            "val_auto": val_auto,
         })
 
     # Filtrar solo valores mayores a 0 para el Top 5
@@ -281,8 +375,8 @@ def procesar_y_enviar():
             if i < len(lista_top):
                 item = lista_top[i]
                 val = item[f"val_{ramo}"]
-                nombre = item['intermediario']
-                
+                nombre = item["intermediario"]
+
                 if val <= 0:
                     detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(0.0)})</span>"
                 elif cumple_meta(ramo, val):
@@ -293,14 +387,21 @@ def procesar_y_enviar():
                         detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(val)})</span>"
                     else:
                         falta = meta - val
-                        detalle = f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>({format_moneda(val)})</span><br><span style='font-size: 15px; color: #c2410c; font-weight: bold; padding-left: 20px;'>— Te faltan {format_moneda(falta)} para ganar!!</span>"
-                
+                        detalle = (
+                            f"<b>{nombre}</b> <span style='color: #64748b; font-weight: normal; font-size: 18px;'>"
+                            f"({format_moneda(val)})</span><br><span style='font-size: 15px; color: #c2410c; "
+                            f"font-weight: bold; padding-left: 20px;'>— Te faltan {format_moneda(falta)} para ganar!!</span>"
+                        )
+
                 html_tops += f"{i+1}. {detalle}<br>"
             else:
                 html_tops += f"{i+1}. <span style='color: #0284c7; font-style: italic; font-weight: bold;'>Tú puedes estar en este Top</span><br>"
         return html_tops
 
-    meses_es = {1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio", 7: "julio", 8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre"}
+    meses_es = {
+        1: "enero", 2: "febrero", 3: "marzo", 4: "abril", 5: "mayo", 6: "junio",
+        7: "julio", 8: "agosto", 9: "septiembre", 10: "octubre", 11: "noviembre", 12: "diciembre",
+    }
     mes_actual = meses_es.get(datetime.now().month, "mes")
 
     datos_procesados.sort(key=lambda x: (x["val_local"], x["val_inter"], x["val_vida"], x["val_auto"]), reverse=True)
@@ -332,7 +433,7 @@ def procesar_y_enviar():
     <div style="font-family: Arial, sans-serif; color: #1e293b; text-align: left;">
         <div style="font-size: 28px; font-weight: bold; color: #0284c7; margin-bottom: 14px; letter-spacing: 0.5px; text-align: left;">🔥 EQUIPO MEGAPODEROSOS 💪</div>
         <div style="font-size: 22px; font-weight: bold; color: #334155; margin-bottom: 20px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; text-align: left;">📊 Numeritos del mes de {mes_actual.capitalize()}</div>
-        
+
         <table style="width: 100%; border-collapse: collapse; font-size: 19px; line-height: 1.6; text-align: left;">
             <tr>
                 <td style="width: 50%; vertical-align: top; padding-right: 16px; padding-bottom: 25px; text-align: left;">
@@ -363,7 +464,7 @@ def procesar_y_enviar():
                 </td>
             </tr>
         </table>
-        
+
         <div style="margin-top: 20px; font-size: 19px; color: #475569; border-top: 1px solid #e2e8f0; padding-top: 16px; text-align: left; font-weight: bold;">
             A continuación, el detalle completo de la producción:
         </div>
@@ -440,6 +541,8 @@ def procesar_y_enviar():
         print("Correo enviado exitosamente.")
     except Exception as e:
         print(f"Error al enviar el correo: {e}")
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     procesar_y_enviar()
